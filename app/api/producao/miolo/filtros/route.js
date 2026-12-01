@@ -6,7 +6,7 @@ export const dynamic = 'force-dynamic';
 export async function GET() {
   try {
     const result = await pool.query(`
-      SELECT p.grafica, p.filtro_producao, p.tiragem, c.dados_calculo
+      SELECT p.grafica, p.filtro_producao, p.tiragem, p.sku_miolo, c.dados_calculo
       FROM prod_miolo p
       LEFT JOIN os_calculos c 
         ON UPPER(TRIM(p.sku_miolo)) = UPPER(TRIM(c.sku_miolo))
@@ -45,10 +45,12 @@ export async function GET() {
           total_skus: 0,
           skus_calculados: 0,
           tiragem_total: 0,
-          tempo_total_decimal: 0
+          tempo_total_decimal: 0,
+          skus: new Set() // SKUs do lote (miolo + capas) — usado pela busca da tela
         };
       }
-      
+
+      if (row.sku_miolo) lotesMap[key].skus.add(String(row.sku_miolo).trim().toUpperCase());
       lotesMap[key].total_skus += 1;
       lotesMap[key].tiragem_total += Number(row.tiragem) || 0;
       
@@ -66,7 +68,21 @@ export async function GET() {
       }
     });
 
-    return NextResponse.json(Object.values(lotesMap), { status: 200 });
+    // SKUs das capas também entram na busca (ex.: pesquisar pelo código da capa acha o lote)
+    const capas = await pool.query(`
+      SELECT grafica, filtro_producao, sku_capa FROM prod_capas
+      WHERE grafica IS NOT NULL AND filtro_producao IS NOT NULL AND sku_capa IS NOT NULL
+    `);
+    const porChaveNormalizada = new Map(
+      Object.values(lotesMap).map(l => [`${String(l.grafica).trim().toUpperCase()}|${String(l.filtro_producao).trim().toUpperCase()}`, l])
+    );
+    capas.rows.forEach(c => {
+      const lote = porChaveNormalizada.get(`${String(c.grafica).trim().toUpperCase()}|${String(c.filtro_producao).trim().toUpperCase()}`);
+      if (lote) lote.skus.add(String(c.sku_capa).trim().toUpperCase());
+    });
+
+    const lotes = Object.values(lotesMap).map(l => ({ ...l, skus: Array.from(l.skus) }));
+    return NextResponse.json(lotes, { status: 200 });
   } catch (error) {
     console.error(error);
     return NextResponse.json({ message: "Erro interno" }, { status: 500 });

@@ -1,5 +1,6 @@
 "use client";
 import { useEffect, useState, useRef } from 'react';
+import { AbasCalculo, BarraAcaoMassa, BuscaLotes, CabecalhoPainel, CartoesKpi, LinhaVazia, SkusEncontrados, filtrarItens, filtrarLotes } from '../_components/PainelLotes';
 
 // Auxiliares de conversão de tempo
 // Frete (hh:mm -> horas decimais): cobrado UMA vez por etapa/máquina, não por setup.
@@ -65,7 +66,10 @@ export default function CalculoKits() {
   
   // 🔴 NOVO ESTADO: Filtro Global de Gráfica
   const [filtroGraficaGlobal, setFiltroGraficaGlobal] = useState('');
-  
+  // Busca do painel (lote, gráfica ou SKU) e da fila do lote (kit/SKU/descrição)
+  const [buscaLotes, setBuscaLotes] = useState('');
+  const [buscaFila, setBuscaFila] = useState('');
+
   const [lotesDisponiveis, setLotesDisponiveis] = useState<any[]>([]);
   const [maquinasCarregadas, setMaquinasCarregadas] = useState<any[]>([]);
   const [kits, setKits] = useState<any[]>([]);
@@ -134,7 +138,7 @@ export default function CalculoKits() {
   const carregarLotesIniciais = () => {
     fetch(`/api/producao/kits/filtros?ts=${Date.now()}`)
       .then(res => res.json())
-      .then(setLotesDisponiveis)
+      .then(d => setLotesDisponiveis(Array.isArray(d) ? d : []))
       .catch(() => {});
   };
 
@@ -166,14 +170,17 @@ export default function CalculoKits() {
         // id_codigo_kit (preferindo a linha que já tem cálculo) para evitar
         // linhas/keys repetidas e totais de tiragem/tempo inflados.
         const porKit = new Map<string, any>();
+        const componentesPorKit = new Map<string, Set<string>>(); // SKUs de capa/miolo de cada kit (busca)
         for (const linha of dados) {
           const chave = String(linha.id_codigo_kit || '').trim().toUpperCase();
           const existente = porKit.get(chave);
           if (!existente || (!existente.dados_calculo && linha.dados_calculo)) {
             porKit.set(chave, linha);
           }
+          if (!componentesPorKit.has(chave)) componentesPorKit.set(chave, new Set());
+          [linha.id_codigo_sku_capa, linha.sku_miolo_ref].forEach(s => { if (s) componentesPorKit.get(chave)!.add(String(s).trim()); });
         }
-        setKits(Array.from(porKit.values()));
+        setKits(Array.from(porKit.entries()).map(([chave, k]) => ({ ...k, _skusComponentes: Array.from(componentesPorKit.get(chave) || []) })));
         setKitsSelecionados(prev => (loteEscolhido === filtroProducao && graficaEscolhida === grafica) ? prev : []);
         setEtapa(2);
       } else {
@@ -454,10 +461,14 @@ export default function CalculoKits() {
     }
   };
 
-  // 🔴 1. VARIÁVEL DE FILTRAGEM DE GRÁFICA
-  const lotesFiltrados = lotesDisponiveis.filter(l => 
-    !filtroGraficaGlobal || String(l.grafica).toUpperCase() === filtroGraficaGlobal.toUpperCase()
-  );
+  // Filtro de gráfica + busca por lote/gráfica/SKU (mesma regra da tela de Produção)
+  const lotesFiltrados = filtrarLotes(lotesDisponiveis, filtroGraficaGlobal, buscaLotes);
+
+  // Ao abrir um lote achado por SKU, a fila já abre filtrada pelo mesmo termo
+  const abrirFilaDoLote = (l: any) => {
+    setBuscaFila(l.skusEncontrados?.length > 0 ? buscaLotes : '');
+    carregarKitsDoLote(l.filtro_producao, l.grafica);
+  };
 
   return (
     <div className="w-full text-left font-sans relative">
@@ -599,44 +610,45 @@ export default function CalculoKits() {
 
       {/* ETAPA 1: SELEÇÃO DE LOTES */}
       {etapa === 1 && (() => {
-        const globalKits = lotesFiltrados.reduce((acc, l) => acc + (l.total_skus || 0), 0);
-        const globalCalculados = lotesFiltrados.reduce((acc, l) => acc + (l.skus_calculados || 0), 0);
+        const globalKits = lotesFiltrados.reduce((acc, l) => acc + (Number(l.total_skus) || 0), 0);
+        const globalCalculados = lotesFiltrados.reduce((acc, l) => acc + (Number(l.skus_calculados) || 0), 0);
+        const globalTiragem = lotesFiltrados.reduce((acc, l) => acc + (Number(l.tiragem_total) || 0), 0);
+        const globalTempoDecimal = lotesFiltrados.reduce((acc, l) => acc + (Number(l.tempo_total_decimal) || 0), 0);
 
         return (
           <>
-            <header className="mb-6 border-b border-slate-200 pb-4 flex flex-col md:flex-row md:justify-between md:items-end gap-4">
-              <div>
-                <h1 className="text-2xl font-black text-slate-900 tracking-tight">Módulo de Montagem de Kits</h1>
-                <p className="text-sm text-slate-500 font-medium mt-1">Gerenciamento de empacotamento, shrinkagem de segurança e fator de complexidade.</p>
-              </div>
+            <AbasCalculo ativa="kits" />
+            <CabecalhoPainel
+              titulo="Painel de Lotes — Kits"
+              subtitulo="Montagem de kits: encaixotamento, shrink e fator de complexidade por lote."
+            />
 
-              {/* 🔴 1. DROPDOWN DO FILTRO DE GRÁFICA */}
-              <select
-                value={filtroGraficaGlobal}
-                onChange={(e) => setFiltroGraficaGlobal(e.target.value)}
-                className="w-full md:w-auto border border-slate-200 rounded-lg p-2.5 text-sm font-bold text-slate-700 bg-white shadow-sm outline-none cursor-pointer focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all"
-              >
-                <option value="">-- Filtrar por Gráfica (Todas) --</option>
-                {Array.from(new Set(lotesDisponiveis.map(l => String(l.grafica).toUpperCase()))).map(g => (
-                  <option key={g} value={g}>{g}</option>
-                ))}
-              </select>
-            </header>
+            <CartoesKpi cartoes={[
+              { rotulo: 'Total de Kits', valor: `${globalKits} Kits`, detalhe: <span className="text-amber-600">{globalKits - globalCalculados} Pendentes</span>, cor: 'slate' },
+              { rotulo: 'Kits Calculados', valor: <span className="text-emerald-700">{globalCalculados} Resolvidos</span>, detalhe: `Progresso Geral: ${globalKits > 0 ? Math.round((globalCalculados / globalKits) * 100) : 0}%`, cor: 'blue' },
+              { rotulo: 'Tiragem Total (Volume)', valor: `${globalTiragem.toLocaleString('pt-BR')} pct.`, cor: 'purple' },
+              { rotulo: 'Carga Total Homem-Hora', valor: decimalToTime(globalTempoDecimal), cor: 'emerald' },
+            ]} />
 
-            {lotesSelecionados.length > 0 && (
-              <div className="flex flex-col sm:flex-row sm:items-center gap-3 mb-4 p-3 bg-indigo-50 border border-indigo-200 rounded-xl shadow-sm">
-                <span className="text-sm font-bold text-indigo-900 flex-1">{lotesSelecionados.length} lote(s) selecionado(s)</span>
-                <button onClick={() => executarEmMassa('calcular')} className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold px-4 py-2 rounded-lg text-xs uppercase tracking-wide flex items-center justify-center gap-2 shadow-sm transition-all">
-                  <i className="fas fa-magic"></i> Calcular Pendentes
-                </button>
-                <button onClick={() => setConfirmaApagarMassa(true)} className="border border-red-300 text-red-600 bg-white hover:bg-red-50 font-bold px-4 py-2 rounded-lg text-xs uppercase tracking-wide flex items-center justify-center gap-2 shadow-sm transition-all">
-                  <i className="fas fa-eraser"></i> Apagar Cálculos
-                </button>
-                <button onClick={() => setLotesSelecionados([])} className="text-xs font-bold text-slate-500 hover:bg-white px-3 py-2 rounded-lg">Limpar seleção</button>
-              </div>
-            )}
+            <BuscaLotes
+              busca={buscaLotes} onBusca={setBuscaLotes}
+              placeholder="Buscar por lote, gráfica ou SKU (kit, capa ou miolo) — separe vários com vírgula"
+              graficas={Array.from(new Set(lotesDisponiveis.map(l => String(l.grafica).toUpperCase())))}
+              filtroGrafica={filtroGraficaGlobal} onFiltroGrafica={setFiltroGraficaGlobal}
+              totalVisivel={lotesFiltrados.length} totalGeral={lotesDisponiveis.length}
+            />
 
-            <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-x-auto w-full">
+            <BarraAcaoMassa quantidade={lotesSelecionados.length} rotulo="Lotes Selecionados para Ação Múltipla">
+              <button onClick={() => setLotesSelecionados([])} className="text-xs font-bold text-indigo-200 hover:text-white px-3 py-2 rounded-lg">Limpar seleção</button>
+              <button onClick={() => setConfirmaApagarMassa(true)} className="bg-transparent border border-indigo-400 text-indigo-100 hover:bg-red-600 hover:border-red-600 hover:text-white font-bold px-4 py-2 rounded-lg text-xs transition-colors flex items-center gap-2">
+                <i className="fas fa-eraser"></i> Apagar Cálculos
+              </button>
+              <button onClick={() => executarEmMassa('calcular')} className="bg-emerald-500 hover:bg-emerald-400 text-emerald-950 font-black px-6 py-2 rounded-lg shadow-sm text-xs transition-colors flex items-center gap-2 uppercase tracking-wide">
+                <i className="fas fa-magic"></i> Calcular em Massa
+              </button>
+            </BarraAcaoMassa>
+
+            <div className={`bg-white border border-slate-200 shadow-sm overflow-x-auto w-full ${lotesSelecionados.length > 0 ? 'rounded-b-xl' : 'rounded-xl'}`}>
               <table className="w-full text-left border-collapse text-sm min-w-[640px]">
                 <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 uppercase text-[10px] font-bold tracking-wider">
                   <tr>
@@ -652,34 +664,45 @@ export default function CalculoKits() {
                         title="Selecionar todos os lotes filtrados"
                       />
                     </th>
-                    <th className="p-3">Lote Operacional</th>
-                    <th className="p-3">Gráfica Parceira</th>
-                    <th className="p-3 text-center border-l border-slate-200 w-24">Total Projetos</th>
+                    <th className="p-3">Lote de Controle</th>
+                    <th className="p-3 w-40">Gráfica</th>
+                    <th className="p-3 text-center border-l border-slate-200 w-24">Total Kits</th>
                     <th className="p-3 text-center w-24 text-emerald-700 bg-emerald-50/20">Calculados</th>
                     <th className="p-3 text-center w-24 text-amber-700 bg-amber-50/20">Pendentes</th>
+                    <th className="p-3 text-right w-36">Tiragem Acumulada</th>
+                    <th className="p-3 text-center w-40 text-blue-800 bg-blue-50/50">Tempo Acumulado</th>
                     <th className="p-3 text-right pr-4 w-28">Ação</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-slate-700 font-medium">
-                  {lotesFiltrados.map((l, i) => { // 🔴 1. MAPEA APENAS OS FILTRADOS
-                    const pendentes = (l.total_skus || 0) - (l.skus_calculados || 0);
+                  {lotesFiltrados.length === 0 && (
+                    <LinhaVazia colunas={9} texto={buscaLotes ? `Nenhum lote encontrado para "${buscaLotes}".` : 'Nenhum lote de kits importado.'} />
+                  )}
+                  {lotesFiltrados.map((l, i) => {
+                    const pendentes = (Number(l.total_skus) || 0) - (Number(l.skus_calculados) || 0);
+                    const isSelected = lotesSelecionados.includes(chaveLote(l));
                     return (
-                      <tr key={i} className="hover:bg-slate-50/50 transition-colors">
-                        <td className="p-3 pl-4">
+                      <tr key={i} className={`transition-colors cursor-pointer ${isSelected ? 'bg-indigo-50/50' : 'hover:bg-blue-50/40'}`} onClick={() => abrirFilaDoLote(l)}>
+                        <td className="p-3 pl-4 text-center" onClick={e => e.stopPropagation()}>
                           <input
                             type="checkbox"
-                            className="w-4 h-4 cursor-pointer"
-                            checked={lotesSelecionados.includes(chaveLote(l))}
+                            className="w-4 h-4 rounded text-indigo-600 focus:ring-indigo-500 border-slate-300 cursor-pointer"
+                            checked={isSelected}
                             onChange={() => setLotesSelecionados(prev => prev.includes(chaveLote(l)) ? prev.filter(c => c !== chaveLote(l)) : [...prev, chaveLote(l)])}
                           />
                         </td>
-                        <td className="p-3 font-mono font-bold text-slate-800">{l.filtro_producao}</td>
+                        <td className="p-3 font-mono font-bold text-slate-800 hover:text-blue-700">
+                          {l.filtro_producao}
+                          <SkusEncontrados skus={l.skusEncontrados} />
+                        </td>
                         <td className="p-3 text-slate-600 uppercase text-xs font-bold">{l.grafica}</td>
                         <td className="p-3 text-center border-l border-slate-200 font-mono text-slate-700">{l.total_skus}</td>
                         <td className="p-3 text-center font-mono font-bold text-emerald-700 bg-emerald-50/10">{l.skus_calculados}</td>
                         <td className={`p-3 text-center font-mono font-bold bg-amber-50/10 ${pendentes > 0 ? 'text-amber-600' : 'text-slate-400'}`}>{pendentes}</td>
-                        <td className="p-3 text-right pr-4">
-                          <button onClick={() => carregarKitsDoLote(l.filtro_producao, l.grafica)} className="bg-blue-600 hover:bg-blue-700 text-white px-4 py-1.5 rounded-lg text-xs font-bold shadow-sm shadow-blue-600/20 transition-all">
+                        <td className="p-3 text-right font-mono text-slate-600">{Number(l.tiragem_total || 0).toLocaleString('pt-BR')}</td>
+                        <td className="p-3 text-center font-mono font-black text-blue-900 bg-blue-50/20">{decimalToTime(Number(l.tempo_total_decimal) || 0)}</td>
+                        <td className="p-3 text-right pr-4" onClick={e => e.stopPropagation()}>
+                          <button onClick={() => abrirFilaDoLote(l)} className="bg-blue-600 text-white px-4 py-1.5 rounded-lg text-xs font-bold hover:bg-blue-700 shadow-sm transition-colors">
                             Abrir Fila
                           </button>
                         </td>
@@ -712,6 +735,8 @@ export default function CalculoKits() {
           return matchT && matchS;
         });
 
+        const kitsVisiveis = filtrarItens(kits, buscaFila, (k: any) => [k.id_codigo_kit, k.id_descricao_kit, k.tipo_kit, ...(k._skusComponentes || [])]);
+
         const tempoDecimalTotal = kits.reduce((acc, k) => {
           if (!k.dados_calculo) return acc;
           let src = k.dados_calculo;
@@ -731,7 +756,7 @@ export default function CalculoKits() {
                     <i className="fas fa-eraser mr-1"></i> Borracha de Engenharia
                   </button>
                 )}
-                <button onClick={() => { setEtapa(1); carregarLotesIniciais(); }} className="text-sm text-indigo-600 font-bold border border-indigo-200 px-4 py-2 rounded-lg hover:bg-indigo-50 shadow-sm transition-all">
+                <button onClick={() => { setEtapa(1); carregarLotesIniciais(); }} className="text-sm text-blue-600 font-bold border border-blue-200 px-4 py-2 rounded-lg hover:bg-blue-50 shadow-sm transition-all">
                   Voltar aos Lotes
                 </button>
               </div>
@@ -872,6 +897,12 @@ export default function CalculoKits() {
               </div>
             )}
 
+            <BuscaLotes
+              busca={buscaFila} onBusca={setBuscaFila}
+              placeholder="Buscar kit por código, descrição, tipo ou SKU de componente (capa/miolo)"
+              totalVisivel={kitsVisiveis.length} totalGeral={kits.length} rotuloItens="kits"
+            />
+
             {kitsSelecionados.length > 0 && (
               <div className="flex flex-col sm:flex-row sm:items-center gap-3 mb-4 p-3 bg-indigo-50 border border-indigo-200 rounded-xl shadow-sm">
                 <span className="text-sm font-bold text-indigo-900 flex-1">{kitsSelecionados.length} kit(s) selecionado(s)</span>
@@ -893,9 +924,12 @@ export default function CalculoKits() {
                       <input
                         type="checkbox"
                         className="w-4 h-4 cursor-pointer"
-                        checked={kits.length > 0 && kits.every(k => kitsSelecionados.includes(k.id_codigo_kit))}
-                        onChange={(e) => setKitsSelecionados(e.target.checked ? kits.map(k => k.id_codigo_kit) : [])}
-                        title="Selecionar todos os kits"
+                        checked={kitsVisiveis.length > 0 && kitsVisiveis.every(k => kitsSelecionados.includes(k.id_codigo_kit))}
+                        onChange={(e) => {
+                          const ids = kitsVisiveis.map(k => k.id_codigo_kit);
+                          setKitsSelecionados(prev => e.target.checked ? Array.from(new Set([...prev, ...ids])) : prev.filter(id => !ids.includes(id)));
+                        }}
+                        title="Selecionar todos os kits visíveis"
                       />
                     </th>
                     <th className="p-3 pl-4 w-12 text-center">Abrir</th>
@@ -910,7 +944,8 @@ export default function CalculoKits() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-slate-700 font-medium">
-                  {kits.map((k, idx) => {
+                  {kitsVisiveis.length === 0 && <LinhaVazia colunas={10} texto={`Nenhum kit encontrado para "${buscaFila}".`} />}
+                  {kitsVisiveis.map((k, idx) => {
                     const temCalculo = k.dados_calculo != null;
                     const src = k.dados_calculo || {};
                     const tBox = temCalculo && src.encaixotamento?.resultado ? (src.encaixotamento.resultado.totais?.total ?? 'Pend.') : 'Pend.';

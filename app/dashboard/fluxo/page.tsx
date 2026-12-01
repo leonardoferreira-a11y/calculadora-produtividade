@@ -43,7 +43,7 @@ export default function DashboardFluxoGargalos() {
   useEffect(() => {
     fetch(`/api/producao/miolo/filtros?ts=${Date.now()}`)
       .then(res => res.json())
-      .then(dados => setGraficasDisponiveis(Array.from(new Set(dados.map((d: any) => String(d.grafica).toUpperCase()))) as string[]))
+      .then(dados => Array.isArray(dados) && setGraficasDisponiveis(Array.from(new Set(dados.map((d: any) => String(d.grafica).toUpperCase()))) as string[]))
       .catch(() => {});
   }, []);
 
