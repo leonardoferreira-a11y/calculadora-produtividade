@@ -640,6 +640,10 @@ export default function GanttIndustrial() {
   const [resumoSnapshot, setResumoSnapshot] = useState<SnapshotResumo | null>(null);
   const [dataEntregaResumo, setDataEntregaResumo] = useState('');
   const [resumoCopiado, setResumoCopiado] = useState(false);
+  // Padrão de quantidade de máquinas da gráfica (definido pelo ADMIN, vale para todos)
+  const [padraoMaquinas, setPadraoMaquinas] = useState<Record<string, { usadas: number, modo: string }> | null>(null);
+  const [padraoInfo, setPadraoInfo] = useState<{ atualizado_em?: string; atualizado_por?: string } | null>(null);
+  const [ehAdmin, setEhAdmin] = useState(false);
 
 
   const setoresFixos = ['Impressão', 'Beneficiamento', 'Empastamento', 'Dobra', 'Corte e Vinco', 'Alceadeira', 'Acabamentos Finais', 'Formação de Kit'];
@@ -647,10 +651,11 @@ export default function GanttIndustrial() {
 
   useEffect(() => {
     fetch(`/api/producao/miolo/filtros?ts=${Date.now()}`).then(res => res.json()).then(dados => {
+      if (!Array.isArray(dados)) return;
       setGraficasDisponiveis(Array.from(new Set(dados.map((d: any) => String(d.grafica).toUpperCase()))) as string[]);
     }).catch(() => {});
-    const saved = localStorage.getItem('gantt_simulacao_estado');
-    if (saved) { try { setSimuladores(JSON.parse(saved)); } catch(e){} }
+    // Estado antigo por navegador: não é mais usado — o Gantt sempre abre no padrão da gráfica.
+    try { localStorage.removeItem('gantt_simulacao_estado'); } catch (e) {}
   }, []);
 
   useEffect(() => {
@@ -687,8 +692,16 @@ export default function GanttIndustrial() {
       const dadosMaq = await resMaq.json();
       const mFiltradas = dadosMaq.filter((m: any) => m.ativo !== false && String(m.grafica || '').toUpperCase() === graficaAlvo);
       let listaMaquinasFinal = mFiltradas.filter((m: any) => !String(m.modelo).toLowerCase().includes('espiralar'));
-      const espiraisFisicas = mFiltradas.filter((m: any) => String(m.modelo).toLowerCase().includes('espiralar') || String(m.tipo).toLowerCase().includes('espiral'));
-      const capacidadePessoasEspiral = espiraisFisicas.reduce((acc: number, m: any) => acc + Math.max(Number(m.pessoas || 1), Number(m.maquinas || 1)), 0);
+      // Mesmo critério do motor (api/producao/gantt): espirais manuais (sem "auto"/"semi").
+      const ehEspiralManual = (m: any) => {
+        const tp = String(m.tipo || '').toLowerCase(), md = String(m.modelo || '').toLowerCase();
+        return (tp.includes('espiral') || md.includes('espiral')) &&
+          (tp.includes('manual') || md.includes('manual') || (!tp.includes('auto') && !tp.includes('semi') && !md.includes('auto') && !md.includes('semi')));
+      };
+      const espiraisFisicas = mFiltradas.filter(ehEspiralManual);
+      // A linha unificada é UMA linha física: cada cadastro só muda a produtividade conforme o
+      // material (tamanho da espiral). Capacidade = maior equipe cadastrada, não a soma.
+      const capacidadePessoasEspiral = espiraisFisicas.reduce((acc: number, m: any) => Math.max(acc, Number(m.pessoas || 1), Number(m.maquinas || 1)), 0);
       const limiteFinalEspiral = Math.max(1, capacidadePessoasEspiral);
       listaMaquinasFinal.push({ id: 'ESPIRALAR_MANUAL_UNIFIED', modelo: 'Linha Unificada de Espiralação Manual', tipo: 'Acabamentos Finais', dias_trabalho: espiraisFisicas[0]?.dias_trabalho || 5, horas_diarias: espiraisFisicas[0]?.horas_diarias || 24, maquinas: limiteFinalEspiral, pessoas: limiteFinalEspiral, grafica: graficaAlvo });
 
@@ -742,12 +755,73 @@ export default function GanttIndustrial() {
     }
   };
 
-  const handleAlterarSimulacao = useCallback((maquinaId: string, qtdUsadas: number, modo: string) => {
-    setSimuladores(prev => {
-      const n = { ...prev, [maquinaId]: { usadas: qtdUsadas, modo } };
-      localStorage.setItem('gantt_simulacao_estado', JSON.stringify(n));
-      return n;
+  // Busca o padrão de máquinas da gráfica salvo pelo ADMIN ({} se ainda não houver).
+  const carregarPadraoMaquinas = async (graficaAlvo: string) => {
+    try {
+      const res = await fetch(`/api/producao/gantt/padrao-maquinas?grafica=${encodeURIComponent(graficaAlvo)}`, { cache: 'no-store' });
+      if (!res.ok) throw new Error();
+      const dados = await res.json();
+      // O botão "Salvar como padrão" só aparece para ADMIN (a sessão é conferida no servidor)
+      setEhAdmin(dados?.pode_editar === true);
+      const cfg = dados?.config && typeof dados.config === 'object' ? dados.config : {};
+      setPadraoMaquinas(cfg);
+      setPadraoInfo(dados?.config ? { atualizado_em: dados.atualizado_em, atualizado_por: dados.atualizado_por } : null);
+      return cfg as Record<string, { usadas: number, modo: string }>;
+    } catch (e) {
+      setPadraoMaquinas({});
+      setPadraoInfo(null);
+      return {};
+    }
+  };
+
+  // Abrir uma gráfica SEMPRE começa do padrão do ADMIN (independente do usuário).
+  // Máquinas fora do padrão caem no default do sistema (toda a qtd; Impressão=Concorrente).
+  const abrirGanttComPadrao = async (graficaAlvo: string) => {
+    if (isLoading) return;
+    const padrao = await carregarPadraoMaquinas(graficaAlvo);
+    abrirGanttDaGrafica(graficaAlvo, padrao);
+  };
+
+  const handleVoltarAoPadrao = async () => {
+    const padrao = await carregarPadraoMaquinas(graficaSelecionada);
+    setIsDirty(false);
+    setAppliedLotesOcultos(new Set(draftLotesOcultos));
+    const lotesVisiveis = draftOtimizarLacunas ? draftPrioridades.filter(l => !draftLotesOcultos.has(l)) : [];
+    await abrirGanttDaGrafica(graficaSelecionada, padrao, lotesVisiveis, draftPrioridades);
+    setImpactoToast('↺ Quantidade de máquinas voltou ao padrão da gráfica.');
+    setTimeout(() => setImpactoToast(null), 5000);
+  };
+
+  const handleSalvarComoPadrao = async () => {
+    // Salva só as máquinas desta gráfica que estão na tela
+    const config: Record<string, { usadas: number, modo: string }> = {};
+    maquinas.forEach(m => { config[m.id] = simuladores[m.id] || configPadraoMaquina(m); });
+    try {
+      const res = await fetch('/api/producao/gantt/padrao-maquinas', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ grafica: graficaSelecionada, config }) });
+      const dados = await res.json().catch(() => ({}));
+      if (!res.ok) { setImpactoToast(`⚠️ Não foi possível salvar o padrão: ${dados.message || `HTTP ${res.status}`}`); return; }
+      setPadraoMaquinas(dados.config || config);
+      setPadraoInfo({ atualizado_em: new Date().toISOString() });
+      setImpactoToast(`✅ Padrão de máquinas da ${graficaSelecionada} salvo para todos os usuários.`);
+      setTimeout(() => setImpactoToast(null), 5000);
+    } catch (e) {
+      setImpactoToast('⚠️ Falha ao salvar o padrão. Verifique a conexão.');
+    }
+  };
+
+  // Configuração em tela difere do padrão salvo? (só para sinalizar no botão)
+  const foraDoPadrao = useMemo(() => {
+    if (!padraoMaquinas) return false;
+    return maquinas.some(m => {
+      const atual = simuladores[m.id] || configPadraoMaquina(m);
+      const pad = padraoMaquinas[m.id] || configPadraoMaquina(m);
+      return Number(atual.usadas) !== Number(pad.usadas) || String(atual.modo) !== String(pad.modo);
     });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [padraoMaquinas, simuladores, maquinas]);
+
+  const handleAlterarSimulacao = useCallback((maquinaId: string, qtdUsadas: number, modo: string) => {
+    setSimuladores(prev => ({ ...prev, [maquinaId]: { usadas: qtdUsadas, modo } }));
     setIsDirty(true);
   }, []);
 
@@ -1214,7 +1288,7 @@ export default function GanttIndustrial() {
           <header className="mb-6 border-b border-slate-200 pb-4"><h1 className="text-2xl font-black text-slate-900 tracking-tight">Orquestrador de Linha de Tempo (Gantt)</h1></header>
           <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-6">
             {graficasDisponiveis.map((graf, i) => (
-              <div key={i} className="bg-white rounded-xl border border-slate-200 shadow-sm p-6 text-center cursor-pointer transition-all hover:-translate-y-1 hover:shadow-md hover:border-slate-300" onClick={() => abrirGanttDaGrafica(graf)}>
+              <div key={i} className="bg-white rounded-xl border border-slate-200 shadow-sm p-6 text-center cursor-pointer transition-all hover:-translate-y-1 hover:shadow-md hover:border-slate-300" onClick={() => abrirGanttComPadrao(graf)}>
                 <h3 className="text-lg font-black text-slate-900 uppercase tracking-tight mb-4">{graf}</h3>
                 <button disabled={isLoading} className="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-2.5 px-4 rounded-lg shadow-sm shadow-blue-600/20 transition-all text-xs uppercase disabled:opacity-50">Abrir Painel Gráfico</button>
               </div>
@@ -1226,8 +1300,8 @@ export default function GanttIndustrial() {
       {etapa === 2 && (
         <div className="w-full h-[calc(100vh-140px)] flex flex-col border border-slate-200 rounded-xl shadow-sm overflow-hidden bg-white">
           <header className="bg-slate-800 text-white p-3 flex justify-between items-center z-50 select-none">
-            <h1 className="text-sm font-bold uppercase">Parque Produtivo: {graficaSelecionada}</h1>
-            <div className="flex gap-3 items-center">
+            <h1 className="text-sm font-bold uppercase shrink-0 mr-3">Parque Produtivo: {graficaSelecionada}</h1>
+            <div className="flex flex-wrap justify-end gap-2 items-center">
               <div className="relative flex items-center bg-slate-700 rounded-lg border border-slate-600 px-2 py-1">
                 <i className="fas fa-search text-slate-400 text-xs mr-2"></i>
                 <input type="text" placeholder="Filtrar SKU..." value={buscaSkuQuery} onChange={(e) => setBuscaSkuQuery(e.target.value)} className="bg-transparent text-white font-mono font-bold text-xs outline-none w-32 placeholder-slate-400" />
@@ -1303,6 +1377,16 @@ export default function GanttIndustrial() {
                 </button>
               )}
               {(skuDestacado || kitComponentesDestacados.size > 0) && <button onClick={() => { setSkuDestacado(null); setKitComponentesDestacados(new Set()); }} className="bg-amber-500 text-slate-900 font-bold px-2 py-1.5 rounded-lg text-[10px] uppercase shadow">Limpar SKU</button>}
+              <button onClick={handleVoltarAoPadrao} disabled={isLoading}
+                title={padraoInfo?.atualizado_em ? `Volta a quantidade/modo das máquinas para o padrão da gráfica (salvo em ${new Date(padraoInfo.atualizado_em).toLocaleString('pt-BR')}${padraoInfo.atualizado_por ? ` por ${padraoInfo.atualizado_por}` : ''}) e recalcula` : 'Nenhum padrão salvo pelo administrador: volta para o padrão do sistema (toda a quantidade; Impressão = Concorrente) e recalcula'}
+                className={`font-bold px-3 py-1.5 rounded-lg text-xs shadow-sm disabled:opacity-50 border ${foraDoPadrao ? 'bg-amber-500 hover:bg-amber-400 border-amber-600 text-slate-900' : 'bg-slate-700 hover:bg-slate-600 border-slate-600 text-white'}`}>
+                <i className="fas fa-undo mr-1"></i> Voltar ao padrão de quantidade de máquinas
+              </button>
+              {ehAdmin && (
+                <button onClick={handleSalvarComoPadrao} disabled={isLoading} title="ADMIN: grava a quantidade/modo atuais das máquinas como o padrão desta gráfica para TODOS os usuários" className="bg-slate-700 hover:bg-slate-600 border border-slate-600 text-white font-bold px-3 py-1.5 rounded-lg text-xs shadow-sm disabled:opacity-50">
+                  <i className="fas fa-save mr-1"></i> Salvar como padrão
+                </button>
+              )}
               <button onClick={() => setShowModalRelatorio(true)} className="bg-teal-600 hover:bg-teal-500 text-white font-bold px-3 py-1.5 rounded-lg text-xs shadow-sm"><i className="fas fa-file-alt mr-1"></i> Prazos</button>
               <button onClick={handleGerarResumoExecutivo} disabled={isLoading || tarefasGlobais.length === 0} title={isDirty ? 'Gera o resumo do Gantt que está em tela (há alterações ainda não recalculadas)' : 'Gera o resumo do Gantt que está em tela, sem recalcular'} className="bg-indigo-600 hover:bg-indigo-500 text-white font-bold px-3 py-1.5 rounded-lg text-xs shadow-sm disabled:opacity-50"><i className="fas fa-clipboard-list mr-1"></i> Gerar Resumo Executivo</button>
               <button onClick={() => {

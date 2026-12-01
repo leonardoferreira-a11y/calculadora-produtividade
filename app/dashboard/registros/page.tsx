@@ -1,5 +1,6 @@
 "use client";
 import { useEffect, useState, useRef, Fragment } from 'react';
+import { AbasCalculo, BarraAcaoMassa, BuscaLotes, CabecalhoPainel, CartoesKpi, LinhaVazia, SkusEncontrados, filtrarItens, filtrarLotes } from '../_components/PainelLotes';
 
 // Auxiliares de conversão de tempo
 // Frete (hh:mm -> horas decimais): cobrado UMA vez por etapa/máquina, não por setup.
@@ -38,17 +39,21 @@ const tempoParaCSV = (timeStr: string) => {
   return `${String(Math.floor(totalMin / 60)).padStart(2, '0')}:${String(totalMin % 60).padStart(2, '0')}`;
 };
 
+// Mesma ordem do cálculo (miolo, capa, encarte/adesivo, acabamentos)
 const SECOES_CSV_DETALHADO: Array<[string, string]> = [
   ['impressao', 'Impressão Miolo'], ['impressao_capa', 'Impressão Capa'],
+  ['beneficiamento_capa', 'Beneficiamento Capa'], ['empastamento_capa', 'Empastamento Capa'],
   ['impressao_encarte', 'Impressão Encarte'], ['impressao_adesivo', 'Impressão Adesivo'],
-  ['corte_vinco', 'Corte e Vinco'], ['beneficiamento_capa', 'Beneficiamento Capa'],
-  ['empastamento_capa', 'Empastamento Capa'], ['dobra', 'Dobra'],
+  ['corte_vinco', 'Corte e Vinco'], ['dobra', 'Dobra'],
   ['alceamento', 'Alceamento'], ['grampo', 'Grampo'], ['espiral', 'Espiral'],
 ];
 
 const ETAPAS_CSV_CONSOLIDADO: Array<[string, string]> = [
-  ['impressao', 'T.Impressão'], ['impressao_capa', 'T.Capa'], ['impressao_encarte', 'T.Encarte'],
-  ['dobra', 'T.Dobra'], ['alceamento', 'T.Alceamento'], ['grampo', 'T.Grampo'], ['espiral', 'T.Espiral'],
+  ['impressao', 'T.Impressão Miolo'], ['impressao_capa', 'T.Impressão Capa'],
+  ['beneficiamento_capa', 'T.Beneficiamento Capa'], ['empastamento_capa', 'T.Empastamento Capa'],
+  ['impressao_encarte', 'T.Impressão Encarte'], ['impressao_adesivo', 'T.Impressão Adesivo'],
+  ['corte_vinco', 'T.Corte e Vinco'], ['dobra', 'T.Dobra'],
+  ['alceamento', 'T.Alceamento'], ['grampo', 'T.Grampo'], ['espiral', 'T.Espiral'],
 ];
 
 const CABECALHO_CSV_DETALHADO = 'Gráfica;Lote;SKU;Etapa;Tempo Setup;Tempo Rodagem;Tempo Total';
@@ -123,6 +128,9 @@ export default function RegistrosTempo() {
   const [filtroProducao, setFiltroProducao] = useState('');
   
   const [filtroGraficaGlobal, setFiltroGraficaGlobal] = useState('');
+  // Busca do painel (lote, gráfica ou SKU) e da fila do lote (SKU/descrição/acabamento)
+  const [buscaLotes, setBuscaLotes] = useState('');
+  const [buscaFila, setBuscaFila] = useState('');
   
   const [skus, setSkus] = useState<any[]>([]);
   const [capasDoLote, setCapasDoLote] = useState<any[]>([]);
@@ -180,7 +188,7 @@ export default function RegistrosTempo() {
   const [tooltipAtivo, setTooltipAtivo] = useState<string | null>(null);
 
   const carregarFiltrosIniciais = () => {
-    fetch(`/api/producao/miolo/filtros?ts=${Date.now()}`).then(res => res.json()).then(setLotesDisponiveis).catch(() => {});
+    fetch(`/api/producao/miolo/filtros?ts=${Date.now()}`).then(res => res.json()).then(d => setLotesDisponiveis(Array.isArray(d) ? d : [])).catch(() => {});
   };
 
   useEffect(() => {
@@ -220,6 +228,12 @@ export default function RegistrosTempo() {
       }
     }
   }, [acaoPendenteMassa, skus, maquinasCargadas]);
+
+  // O robô só pode rodar com o parque da gráfica ATUAL já carregado (a lista chega
+  // por fetch depois de abrir o lote e pode ainda ser vazia ou de outra gráfica).
+  const graficaAtualNorm = String(grafica || '').trim().toUpperCase();
+  const parquePronto = maquinasCargadas.length > 0 &&
+    maquinasCargadas.every(m => String(m.grafica || '').trim().toUpperCase() === graficaAtualNorm);
 
   const pendentesRaw = skus.filter(s => s.dados_calculo == null);
   const opcoesAcabRobo = Array.from(new Set(pendentesRaw.map(s => String(s.acabamento || '').toUpperCase()))).filter(Boolean);
@@ -969,15 +983,17 @@ export default function RegistrosTempo() {
     const lombadaNum = Number(String(lombada_mm || '0').replace(',', '.'));
     const tiragemProduzida = analiseImpressao.parametros.tiragemProduzida;
     
-    let tempoFuracaoDecimal = 0, exigeFuracaoManual = false, velFuracaoMapeada = 0, setupFuracaoMapeado = '00:00', totalPaginasFuras = 0;
+    let tempoFuracaoDecimal = 0, exigeFuracaoManual = false, velFuracaoMapeada = 0, setupFuracaoMapeado = '00:00', totalFolhasFuradas = 0;
+    // Furação é feita por FOLHA (1 folha = 2 páginas, frente e verso), não por página
+    const folhasPorLivro = Math.ceil((Number(paginasLivro) || 0) / 2);
     if (maquinaFuracao) {
       const tec = String(maquinaFuracao.tipo || '').toUpperCase() + " " + String(maquinaFuracao.modelo || '').toUpperCase();
       if (!tec.includes('AUTO') && !tec.includes('SEMI')) {
         exigeFuracaoManual = true;
         velFuracaoMapeada = Number(maquinaFuracao.produtividade_unit) || 1;
         setupFuracaoMapeado = (maquinaFuracao.setup || '00:00');
-        totalPaginasFuras = paginasLivro * tiragemProduzida;
-        tempoFuracaoDecimal = timeToDecimal(setupFuracaoMapeado) + freteDe(maquinaFuracao) + (totalPaginasFuras / velFuracaoMapeada);
+        totalFolhasFuradas = folhasPorLivro * tiragemProduzida;
+        tempoFuracaoDecimal = timeToDecimal(setupFuracaoMapeado) + freteDe(maquinaFuracao) + (totalFolhasFuradas / velFuracaoMapeada);
       }
     }
 
@@ -1027,7 +1043,8 @@ export default function RegistrosTempo() {
           setupFuracaoStr: setupFuracaoMapeado, 
           velEspiral: velocidadeEspiral, 
           limiteLombada: maquinaEspiral.limite_lombada, 
-          totalPaginasFuras, 
+          totalFolhasFuradas,
+          folhasPorLivro,
           livrosEspiralados: tiragemProduzida,
           hitLimit: hitLimit,
           falhaJson: falhaJson
@@ -1081,10 +1098,18 @@ export default function RegistrosTempo() {
 
     if (skusAlvo.length === 0) return;
 
+    // Sem o parque de máquinas da gráfica carregado, o robô gravaria o SKU como
+    // "calculado" com todas as etapas vazias.
+    if (!parquePronto) {
+      alert("As máquinas da gráfica ainda estão carregando. Aguarde alguns segundos e rode o robô de novo.");
+      return;
+    }
+
     setModalRobo(true);
     setProgressoRobo({ atual: 0, total: skusAlvo.length, status: 'processando', tipo: 'Calculando' });
     cancelarRoboRef.current = false;
     let sucessoCount = 0;
+    const semMaquina: string[] = [];
     // Load-balancing counter: distributes assignments across equivalent machines
     const contadorMaquinas: Record<string, number> = {};
     const getMaquinaComMenorFila = (tipoBusca: string, subtipoBusca?: string) => {
@@ -1121,8 +1146,14 @@ export default function RegistrosTempo() {
       let techCapa = tiragem < 1500 ? "PLANA - DIGITAL" : "PLANA - OFFSET";
 
       const mqImp = robo.impressao ? maquinasCargadas.find(m => String(m.id) === robo.impressao) : getMaquinaIdeal('Impressão', techMiolo);
-      
+
       const resImp = calcularImpressao(mqImp, Number(item.paginacao), Number(item.tiragem));
+      // Sem impressão não há cálculo: não grava nada (o SKU continua pendente na fila)
+      if (!mqImp || !resImp) {
+        semMaquina.push(String(item.sku_miolo));
+        setProgressoRobo({ atual: i + 1, total: skusAlvo.length, status: 'processando', tipo: 'Calculando' });
+        continue;
+      }
       const totalCadernos = resImp ? resImp.totais.qtd : 1;
 
       const capasDoItem = capasDoLote.filter(c => String(c.sku_ref) === String(item.sku_miolo));
@@ -1210,6 +1241,9 @@ export default function RegistrosTempo() {
       } catch (err) { console.error(err); }
     }
     if (!cancelarRoboRef.current) { setProgressoRobo(prev => ({ ...prev, status: 'concluido', atual: sucessoCount })); }
+    if (semMaquina.length > 0) {
+      alert(`${semMaquina.length} SKU(s) não foram gravados porque nenhuma impressora da gráfica atende a eles. Abra a O.S. e escolha a máquina manualmente:\n\n${semMaquina.slice(0, 15).join('\n')}${semMaquina.length > 15 ? '\n...' : ''}`);
+    }
   };
 
   const limparCalculosDaFila = async () => {
@@ -1251,9 +1285,14 @@ export default function RegistrosTempo() {
     }
   };
 
-  const lotesFiltrados = lotesDisponiveis.filter(l => 
-    !filtroGraficaGlobal || String(l.grafica).toUpperCase() === filtroGraficaGlobal.toUpperCase()
-  );
+  // Filtro de gráfica + busca por lote/gráfica/SKU (mesma regra da tela de Kits)
+  const lotesFiltrados = filtrarLotes(lotesDisponiveis, filtroGraficaGlobal, buscaLotes);
+
+  // Ao abrir um lote achado por SKU, a fila já abre filtrada pelo mesmo termo
+  const abrirFilaDoLote = (l: any) => {
+    setBuscaFila(l.skusEncontrados?.length > 0 ? buscaLotes : '');
+    carregarItensDoLote(l.filtro_producao, l.grafica);
+  };
 
   return (
     <div className="w-full text-left font-sans relative">
@@ -1433,12 +1472,11 @@ export default function RegistrosTempo() {
 
         return (
           <>
-            <header className="mb-6 border-b border-slate-200 pb-4 flex flex-col md:flex-row md:justify-between md:items-end gap-4">
-              <div>
-                <h1 className="text-2xl font-black text-slate-900 tracking-tight">Painel Unificado de Lotes Industriais</h1>
-                <p className="text-sm text-slate-500 font-medium mt-1">Torre de controle operacional e status global de balanceamento de tempos.</p>
-              </div>
-              <div className="flex gap-2 items-center">
+            <AbasCalculo ativa="producao" />
+            <CabecalhoPainel
+              titulo="Painel de Lotes — Produção"
+              subtitulo="Miolo, capas, encartes e acabamentos: status e balanceamento de tempos por lote."
+            >
               <div className="relative">
                 <button onClick={() => setShowCsvDropdown(v => !v)} disabled={exportandoCsvPainel} className="text-sm text-teal-700 font-bold border border-teal-200 px-4 py-2.5 rounded-lg hover:bg-teal-50 shadow-sm transition-colors flex items-center gap-2 disabled:opacity-50">
                   {exportandoCsvPainel ? <i className="fas fa-spinner fa-spin mr-1"></i> : <i className="fas fa-file-csv mr-1"></i>} Exportar CSV <i className="fas fa-chevron-down text-xs opacity-60"></i>
@@ -1457,47 +1495,25 @@ export default function RegistrosTempo() {
                   </div>
                 )}
               </div>
-              <select
-                value={filtroGraficaGlobal}
-                onChange={(e) => setFiltroGraficaGlobal(e.target.value)}
-                className="border border-slate-200 rounded-lg p-2.5 text-sm font-medium text-slate-800 bg-slate-50 focus:bg-white focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 outline-none transition-all cursor-pointer w-full md:w-auto"
-              >
-                <option value="">-- Filtrar por Gráfica (Todas) --</option>
-                {Array.from(new Set(lotesDisponiveis.map(l => String(l.grafica).toUpperCase()))).map(g => (
-                  <option key={g} value={g}>{g}</option>
-                ))}
-              </select>
-              </div>
-            </header>
+            </CabecalhoPainel>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
-              <div className="bg-white border border-slate-200 p-4 rounded-xl shadow-sm border-l-4 border-l-slate-800">
-                <span className="text-[10px] uppercase font-bold text-slate-500 block">Total de SKUs na Fábrica</span>
-                <span className="text-lg font-black text-slate-800 block">{globalSkus} Itens Cadastrados</span>
-                <span className="text-xs text-amber-600 font-bold">{globalSkus - globalCalculados} Aguardando Engenharia</span>
-              </div>
-              <div className="bg-white border border-slate-200 p-4 rounded-xl shadow-sm border-l-4 border-l-blue-600">
-                <span className="text-[10px] uppercase font-bold text-slate-500 block">SKUs Concluídos</span>
-                <span className="text-lg font-black text-emerald-700 block">{globalCalculados} Resolvidos</span>
-                <span className="text-xs text-slate-500">Progresso Geral: {globalSkus > 0 ? Math.round((globalCalculados / globalSkus) * 100) : 0}%</span>
-              </div>
-              <div className="bg-white border border-slate-200 p-4 rounded-xl shadow-sm border-l-4 border-l-purple-600">
-                <span className="text-[10px] uppercase font-bold text-slate-500 block">Tiragem Total (Volume)</span>
-                <span className="text-lg font-black font-mono text-purple-900 block">{globalTiragem.toLocaleString('pt-BR')} exemplares</span>
-              </div>
-              <div className="bg-white border border-slate-200 p-4 rounded-xl shadow-sm border-l-4 border-l-emerald-600">
-                <span className="text-[10px] uppercase font-bold text-slate-500 block">Carga Total Homem-Hora</span>
-                <span className="text-lg font-black font-mono text-emerald-800 block">{decimalToTime(globalTempoDecimal)}</span>
-              </div>
-            </div>
+            <CartoesKpi cartoes={[
+              { rotulo: 'Total de SKUs', valor: `${globalSkus} SKUs`, detalhe: <span className="text-amber-600">{globalSkus - globalCalculados} Pendentes</span>, cor: 'slate' },
+              { rotulo: 'SKUs Calculados', valor: <span className="text-emerald-700">{globalCalculados} Resolvidos</span>, detalhe: `Progresso Geral: ${globalSkus > 0 ? Math.round((globalCalculados / globalSkus) * 100) : 0}%`, cor: 'blue' },
+              { rotulo: 'Tiragem Total (Volume)', valor: `${globalTiragem.toLocaleString('pt-BR')} ex.`, cor: 'purple' },
+              { rotulo: 'Carga Total Homem-Hora', valor: decimalToTime(globalTempoDecimal), cor: 'emerald' },
+            ]} />
+
+            <BuscaLotes
+              busca={buscaLotes} onBusca={setBuscaLotes}
+              placeholder="Buscar por lote, gráfica ou SKU (miolo ou capa) — separe vários com vírgula"
+              graficas={Array.from(new Set(lotesDisponiveis.map(l => String(l.grafica).toUpperCase())))}
+              filtroGrafica={filtroGraficaGlobal} onFiltroGrafica={setFiltroGraficaGlobal}
+              totalVisivel={lotesFiltrados.length} totalGeral={lotesDisponiveis.length}
+            />
 
             {/* BARRA DE AÇÃO EM MASSA */}
-            {lotesSelecionados.length > 0 && (
-              <div className="bg-indigo-900 border-x border-t border-indigo-900 p-4 rounded-t-lg flex justify-between items-center shadow-lg animate-in slide-in-from-bottom-4 relative z-10 mb-[-1px]">
-                <span className="font-black text-indigo-100 uppercase text-sm tracking-wide">
-                  <i className="fas fa-layer-group mr-2 text-indigo-400"></i> {lotesSelecionados.length} Lotes Selecionados para Ação Múltipla
-                </span>
-                <div className="flex gap-3 items-center">
+            <BarraAcaoMassa quantidade={lotesSelecionados.length} rotulo="Lotes Selecionados para Ação Múltipla">
                   <select value={loteStatusValue} onChange={e => setLoteStatusValue(e.target.value)}
                     className="bg-indigo-800 border border-indigo-600 rounded-lg px-3 py-2 text-sm font-bold outline-none text-indigo-100 cursor-pointer">
                     <option value="">-- Status do Lote --</option>
@@ -1523,12 +1539,10 @@ export default function RegistrosTempo() {
                     onClick={() => processarLotesPorFora('calcular')}
                     disabled={carregandoLotes}
                     className="bg-emerald-500 hover:bg-emerald-400 text-emerald-950 font-black px-6 py-2 rounded-lg shadow-sm text-xs transition-colors flex items-center gap-2 uppercase tracking-wide disabled:opacity-50">
-                    {carregandoLotes ? <i className="fas fa-spinner fa-spin"></i> : <i className="fas fa-magic"></i>} 
+                    {carregandoLotes ? <i className="fas fa-spinner fa-spin"></i> : <i className="fas fa-magic"></i>}
                     Calcular em Massa
                   </button>
-                </div>
-              </div>
-            )}
+            </BarraAcaoMassa>
 
             <div className={`bg-white border border-slate-200 shadow-sm overflow-hidden w-full ${lotesSelecionados.length > 0 ? 'rounded-b-xl' : 'rounded-xl'}`}>
               <table className="w-full text-left border-collapse text-sm">
@@ -1548,6 +1562,9 @@ export default function RegistrosTempo() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 font-medium">
+                  {lotesFiltrados.length === 0 && (
+                    <LinhaVazia colunas={9} texto={buscaLotes ? `Nenhum lote encontrado para "${buscaLotes}".` : 'Nenhum lote importado.'} />
+                  )}
                   {lotesFiltrados.map((l, i) => {
                     const pendentes = (l.total_skus || 0) - (l.skus_calculados || 0);
                     const isSelected = lotesSelecionados.some(sel => sel.filtro_producao === l.filtro_producao && sel.grafica === l.grafica);
@@ -1584,19 +1601,20 @@ export default function RegistrosTempo() {
                                   <span className="text-[10px] text-slate-400">▶</span>
                                 )}
                               </button>
-                              <span className="cursor-pointer hover:text-blue-700" onClick={() => carregarItensDoLote(l.filtro_producao, l.grafica)}>
+                              <span className="cursor-pointer hover:text-blue-700" onClick={() => abrirFilaDoLote(l)}>
                                 {l.filtro_producao}
                               </span>
                             </div>
+                            <div className="pl-7"><SkusEncontrados skus={l.skusEncontrados} /></div>
                           </td>
-                          <td className="p-3 text-slate-600 uppercase text-xs font-bold cursor-pointer" onClick={() => carregarItensDoLote(l.filtro_producao, l.grafica)}>{l.grafica}</td>
-                          <td className="p-3 text-center border-l border-slate-200 font-mono text-slate-700 cursor-pointer" onClick={() => carregarItensDoLote(l.filtro_producao, l.grafica)}>{l.total_skus}</td>
-                          <td className="p-3 text-center font-mono font-bold text-emerald-700 bg-emerald-50/10 cursor-pointer" onClick={() => carregarItensDoLote(l.filtro_producao, l.grafica)}>{l.skus_calculados}</td>
-                          <td className={`p-3 text-center font-mono font-bold bg-amber-50/10 cursor-pointer ${pendentes > 0 ? 'text-amber-600' : 'text-slate-400'}`} onClick={() => carregarItensDoLote(l.filtro_producao, l.grafica)}>{pendentes}</td>
-                          <td className="p-3 text-right font-mono text-slate-600 cursor-pointer" onClick={() => carregarItensDoLote(l.filtro_producao, l.grafica)}>{Number(l.tiragem_total).toLocaleString('pt-BR')}</td>
-                          <td className="p-3 text-center font-mono font-black text-blue-900 bg-blue-50/20 cursor-pointer" onClick={() => carregarItensDoLote(l.filtro_producao, l.grafica)}>{decimalToTime(l.tempo_total_decimal)}</td>
+                          <td className="p-3 text-slate-600 uppercase text-xs font-bold cursor-pointer" onClick={() => abrirFilaDoLote(l)}>{l.grafica}</td>
+                          <td className="p-3 text-center border-l border-slate-200 font-mono text-slate-700 cursor-pointer" onClick={() => abrirFilaDoLote(l)}>{l.total_skus}</td>
+                          <td className="p-3 text-center font-mono font-bold text-emerald-700 bg-emerald-50/10 cursor-pointer" onClick={() => abrirFilaDoLote(l)}>{l.skus_calculados}</td>
+                          <td className={`p-3 text-center font-mono font-bold bg-amber-50/10 cursor-pointer ${pendentes > 0 ? 'text-amber-600' : 'text-slate-400'}`} onClick={() => abrirFilaDoLote(l)}>{pendentes}</td>
+                          <td className="p-3 text-right font-mono text-slate-600 cursor-pointer" onClick={() => abrirFilaDoLote(l)}>{Number(l.tiragem_total).toLocaleString('pt-BR')}</td>
+                          <td className="p-3 text-center font-mono font-black text-blue-900 bg-blue-50/20 cursor-pointer" onClick={() => abrirFilaDoLote(l)}>{decimalToTime(l.tempo_total_decimal)}</td>
                           <td className="p-3 text-right pr-4">
-                            <button onClick={() => carregarItensDoLote(l.filtro_producao, l.grafica)} className="bg-blue-600 text-white px-4 py-1.5 rounded-lg text-xs font-bold hover:bg-blue-700 shadow-sm transition-colors">
+                            <button onClick={() => abrirFilaDoLote(l)} className="bg-blue-600 text-white px-4 py-1.5 rounded-lg text-xs font-bold hover:bg-blue-700 shadow-sm transition-colors">
                               Abrir Fila
                             </button>
                           </td>
@@ -1706,6 +1724,11 @@ export default function RegistrosTempo() {
       {/* ETAPA 2: FILA DO LOTE */}
       {etapa === 2 && (() => {
         const totalSkusLote = skus.length;
+        // Capas do SKU também entram na busca (pesquisar o código da capa acha o miolo)
+        const skusVisiveis = filtrarItens(skus, buscaFila, (s: any) => [
+          s.sku_miolo, s.descricao, s.acabamento,
+          ...capasDoLote.filter((c: any) => String(c.sku_ref) === String(s.sku_miolo)).map((c: any) => c.sku_capa),
+        ]);
         const skusConcluidosLote = skus.filter(s => s.dados_calculo != null).length;
         const skusRestantesLote = totalSkusLote - skusConcluidosLote;
         const tiragemLote = skus.reduce((acc, s) => acc + Number(s.tiragem || 0), 0);
@@ -1942,13 +1965,21 @@ export default function RegistrosTempo() {
                   </div>
 
                   <div className="flex justify-end">
-                    <button onClick={() => executarAutomacaoEmMassa(false)} disabled={skusAlvoRobo.length === 0} className="bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-400 text-white font-bold px-6 py-2 rounded-lg shadow-sm flex items-center gap-2 text-xs uppercase tracking-wide transition-colors">
-                      <i className="fas fa-magic"></i> Calcular {skusAlvoRobo.length} Item(s) Automático
+                    <button onClick={() => executarAutomacaoEmMassa(false)} disabled={skusAlvoRobo.length === 0 || !parquePronto} className="bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-400 text-white font-bold px-6 py-2 rounded-lg shadow-sm flex items-center gap-2 text-xs uppercase tracking-wide transition-colors">
+                      {parquePronto
+                        ? <><i className="fas fa-magic"></i> Calcular {skusAlvoRobo.length} Item(s) Automático</>
+                        : <><i className="fas fa-spinner fa-spin"></i> Carregando máquinas da gráfica...</>}
                     </button>
                   </div>
                 </div>
               </div>
             )}
+
+            <BuscaLotes
+              busca={buscaFila} onBusca={setBuscaFila}
+              placeholder="Buscar SKU por código, descrição ou acabamento — separe vários com vírgula"
+              totalVisivel={skusVisiveis.length} totalGeral={skus.length} rotuloItens="SKUs"
+            />
 
             <div className="bg-white border border-slate-200 rounded-xl shadow-sm w-full overflow-x-auto">
               <table className="w-full text-left border-collapse text-sm whitespace-nowrap">
@@ -1969,7 +2000,8 @@ export default function RegistrosTempo() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {skus.map((u, index) => {
+                  {skusVisiveis.length === 0 && <LinhaVazia colunas={12} texto={`Nenhum SKU encontrado para "${buscaFila}".`} />}
+                  {skusVisiveis.map((u, index) => {
                     const temCalculo = u.dados_calculo != null;
                     const src = u.dados_calculo || {};
                     
@@ -1994,6 +2026,13 @@ export default function RegistrosTempo() {
                     if (temCalculo && src.espiral?.resultado) tFim = src.espiral.resultado.totais.total;
 
                     const tempoTotalSku = somarTodasAsStringsDeTempo([tImp, tImpCapa, tBenCapa, tEmpCapa, tImpEnc, tImpAde, tCortV, tDob, tAlc, tFim]);
+
+                    const detalharTempos = (itens: Array<[string, string]>) => itens
+                      .filter(([, t]) => t !== '-')
+                      .map(([label, t]) => `${label}: ${t}`)
+                      .join('\n');
+                    const tooltipCapa = detalharTempos([['Impressão', tImpCapa], ['Beneficiamento', tBenCapa], ['Empastamento', tEmpCapa]]);
+                    const tooltipEnc = detalharTempos([['Impressão Encarte', tImpEnc], ['Impressão Adesivo', tImpAde], ['Corte e Vinco', tCortV]]);
 
                     return (
                       <tr key={`${u.id}-${index}`} className="hover:bg-blue-50/50 cursor-pointer group" onClick={() => { 
@@ -2055,8 +2094,8 @@ export default function RegistrosTempo() {
                         <td className="p-3 text-right font-mono font-bold text-slate-700">{Number(u.tiragem).toLocaleString('pt-BR')}</td>
                         <td className="p-3 uppercase text-[10px] border-r border-slate-200 font-bold text-slate-500 pl-4">{u.acabamento}</td>
                         <td className={`p-3 text-center font-mono text-[11px] ${tImp === 'Pend.' ? 'text-slate-400 italic' : 'font-bold text-blue-900 bg-blue-50/20'}`}>{tImp}</td>
-                        <td className={`p-3 text-center font-mono text-[11px] ${tCapaConsolidado === '-' ? 'text-slate-400 italic' : 'font-bold text-indigo-900 bg-indigo-50/20'}`}>{tCapaConsolidado}</td>
-                        <td className={`p-3 text-center font-mono text-[11px] ${tEncConsolidado === '-' ? 'text-slate-400 italic' : 'font-bold text-teal-900 bg-teal-50/20'}`}>{tEncConsolidado}</td>
+                        <td title={tooltipCapa ? `Soma de:\n${tooltipCapa}` : undefined} className={`p-3 text-center font-mono text-[11px] ${tCapaConsolidado === '-' ? 'text-slate-400 italic' : 'font-bold text-indigo-900 bg-indigo-50/20 cursor-help'}`}>{tCapaConsolidado}</td>
+                        <td title={tooltipEnc ? `Soma de:\n${tooltipEnc}` : undefined} className={`p-3 text-center font-mono text-[11px] ${tEncConsolidado === '-' ? 'text-slate-400 italic' : 'font-bold text-teal-900 bg-teal-50/20 cursor-help'}`}>{tEncConsolidado}</td>
                         <td className={`p-3 text-center font-mono text-[11px] ${tDob === 'Pend.' ? 'text-slate-400 italic' : 'font-bold text-amber-900 bg-amber-50/20'}`}>{tDob}</td>
                         <td className={`p-3 text-center font-mono text-[11px] ${tAlc === '-' ? 'text-slate-400 italic' : 'font-bold text-purple-900 bg-purple-50/20'}`}>{tAlc}</td>
                         <td className={`p-3 text-center font-mono text-[11px] border-r border-slate-200 ${tFim === '-' ? 'text-slate-400 italic' : 'font-bold text-emerald-900 bg-emerald-50/20'}`}>{tFim}</td>
@@ -2609,7 +2648,7 @@ export default function RegistrosTempo() {
                       <div className="fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[540px] bg-slate-950 text-white text-xs rounded-lg shadow-xl p-5 z-[9500] border border-orange-700 leading-relaxed animate-in zoom-in-95 duration-150 cursor-default" onClick={(e) => e.stopPropagation()}>
                         <div className="border-b border-orange-700 pb-2 mb-3 flex justify-between items-center"><h4 className="font-bold uppercase tracking-wider text-orange-400 font-mono text-[11px]">Memorial de Cálculo: Empastamento</h4><button onClick={() => setTooltipAtivo(null)} className="text-slate-400 hover:text-white font-bold">X</button></div>
                         <div className="space-y-3 text-slate-300 font-normal normal-case">
-                          <p>O sistema identificou uma Capa do tipo **DURA**. Esse setor calcula o tempo necessário para colar a capa impressa na chapa de papelão Paraná.</p>
+                          <p>O sistema identificou uma Capa do tipo <strong>DURA</strong>. Esse setor calcula o tempo necessário para colar a capa impressa na chapa de papelão Paraná.</p>
                           <p>A matemática calcula <strong>capa a capa</strong>, baseando-se na tiragem com quebra necessária para montagem.</p>
                         </div>
                       </div>
@@ -2752,6 +2791,7 @@ export default function RegistrosTempo() {
                         <div className="space-y-3 text-slate-300 font-normal normal-case">
                           <p><strong>1. Quando se aplica a Canoa?</strong> Este setor é ativado porque o acabamento do material exige grampos em revistas (Canoa).</p>
                           <p><strong>2. Divisão de Gavetas:</strong> A grampeadeira possui <strong>{analiseGrampo?.parametros.gavetas} gavetas</strong>. A quantidade de cadernos totais gerada é cruzada com a capacidade, resultando em <strong>{analiseGrampo?.parametros.entradas} tombos de máquina</strong>.</p>
+                          <p><strong>3. Cronoanálise:</strong> Setup = Setup unitário ({analiseGrampo?.parametros.setupUnitario}) × tombos + Frete. Rodagem = (Livros grampeados × tombos) ÷ Velocidade ({analiseGrampo?.parametros.velocidade?.toLocaleString('pt-BR')} un/h). Na gráfica IMOS, livros com mais de 84 páginas têm o tempo total dobrado.</p>
                         </div>
                       </div>
                     )}
@@ -2816,8 +2856,10 @@ export default function RegistrosTempo() {
                       <div className="fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[540px] bg-slate-950 text-white text-xs rounded-lg shadow-xl p-5 z-[9500] border border-slate-700 leading-relaxed animate-in zoom-in-95 duration-150 cursor-default" onClick={(e) => e.stopPropagation()}>
                         <div className="border-b border-slate-700 pb-2 mb-3 flex justify-between items-center"><h4 className="font-bold uppercase tracking-wider text-amber-400 font-mono text-[11px]">Memorial de Cálculo: Espiral</h4><button onClick={() => setTooltipAtivo(null)} className="text-slate-400 hover:text-white font-bold">X</button></div>
                         <div className="space-y-3 text-slate-300 font-normal normal-case">
-                          <p><strong>1. Furação Manual/Semi:</strong> Se a máquina de furo selecionada exigir operação manual, calcula-se multiplicando o Total de Páginas pela Tiragem com Quebras, para encontrar a carga total de batidas.</p>
-                          <p><strong>2. Espiralação Automática:</strong> O cálculo de velocidade divide os ciclos da garra pela quantidade de mordidas necessárias com base na espessura da <strong>Lombada ({osAtual.lombada}mm)</strong> e cruzado com a Trava Mecânica da máquina.</p>
+                          <p><strong>1. Furação Manual:</strong> A furação é medida em <strong>folhas/h</strong>. Folhas por livro = Páginas ÷ 2 ({osAtual.paginacao} pgs = {Math.ceil((Number(osAtual.paginacao) || 0) / 2)} folhas). Total de folhas furadas = Folhas por livro × Tiragem com Quebras.</p>
+                          <p><strong>2. Tempo de Furação:</strong> Setup + Frete + (Total de folhas furadas ÷ Velocidade em folhas/h). Máquinas Automáticas/Semi (em linha) não geram tempo de furação.</p>
+                          <p><strong>3. Espiralação Automática/Semi:</strong> Velocidade = (Ciclos/min ÷ Passos) × 60, onde Passos = Lombada ({osAtual.lombada}mm) ÷ Divisão (mm), arredondado para cima. O resultado é limitado pela Trava Mecânica (velocidade limite) da máquina. Sem cadastro de ciclos/divisão, usa a Produtividade Padrão.</p>
+                          <p><strong>4. Espiralação Manual:</strong> Tiragem ÷ Produtividade cadastrada (un/h), mais Setup e Frete.</p>
                         </div>
                       </div>
                     )}
@@ -2864,8 +2906,15 @@ export default function RegistrosTempo() {
                           </thead>
                           <tbody className="font-mono text-slate-700 text-xs">
                             <tr className="border-b border-slate-200">
-                              <td className="p-3 pl-4 font-sans text-slate-700">Furação {analiseEspiral.parametros.exigeFuracaoManual ? 'Manual/Semi' : 'Automática/Em Linha'}</td>
-                              <td className="p-3 text-center">{analiseEspiral.parametros.exigeFuracaoManual ? `${analiseEspiral.parametros.velFuracao.toLocaleString()} pgs/h` : '-'}</td>
+                              <td className="p-3 pl-4 font-sans text-slate-700">
+                                Furação {analiseEspiral.parametros.exigeFuracaoManual ? 'Manual' : 'Automática/Em Linha'}
+                                {analiseEspiral.parametros.exigeFuracaoManual && (
+                                  <span className="block text-[10px] text-slate-500 font-mono mt-0.5">
+                                    {analiseEspiral.parametros.folhasPorLivro.toLocaleString('pt-BR')} folhas/livro × {analiseEspiral.parametros.livrosEspiralados.toLocaleString('pt-BR')} un. = {analiseEspiral.parametros.totalFolhasFuradas.toLocaleString('pt-BR')} folhas · Setup {analiseEspiral.parametros.setupFuracaoStr}
+                                  </span>
+                                )}
+                              </td>
+                              <td className="p-3 text-center">{analiseEspiral.parametros.exigeFuracaoManual ? `${analiseEspiral.parametros.velFuracao.toLocaleString('pt-BR')} folhas/h` : '-'}</td>
                               <td className="p-3 text-center pr-4 font-bold">{analiseEspiral.totais.furacao}</td>
                             </tr>
                             <tr className="border-b border-slate-200">

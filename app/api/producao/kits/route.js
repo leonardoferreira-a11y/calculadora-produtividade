@@ -17,7 +17,13 @@ export async function GET(request) {
       `SELECT k.id, k.filtro_producao, k.grafica, k.id_codigo_kit, k.id_descricao_kit, 
               k.id_codigo_sku_capa, -- 🔴 NOVA COLUNA MAPEADA AQUI
               k.espessura_kit_mm, k.qnt_skus, k.tiragem, k.tipo_kit, k.com_shrink, k.data_importacao,
-              c.dados_calculo
+              c.dados_calculo,
+              -- SKU de miolo ligado à capa do componente (usado só na busca da Fila de Kits)
+              (SELECT pc.sku_ref FROM prod_capas pc
+                WHERE UPPER(TRIM(pc.sku_capa)) = UPPER(TRIM(k.id_codigo_sku_capa))
+                  AND UPPER(TRIM(pc.filtro_producao)) = UPPER(TRIM(k.filtro_producao))
+                  AND UPPER(TRIM(pc.grafica)) = UPPER(TRIM(k.grafica))
+                LIMIT 1) AS sku_miolo_ref
        FROM prod_kits k
        LEFT JOIN kit_calculos c 
          ON UPPER(TRIM(k.id_codigo_kit)) = UPPER(TRIM(c.id_codigo_kit))

@@ -439,6 +439,93 @@ export async function POST(request) {
       return { inicio: dataInicioEfetivo, fim: relogio, horasIndisponiveisRegra };
     };
 
+    // 🔴 REGRA DE SOBREPOSIÇÃO (1 DIA): vale para TODA etapa que depende de outra.
+    // - Se a etapa anterior dura até 1 dia (início→fim), a seguinte só começa quando ela termina.
+    // - Se dura MAIS de 1 dia, a seguinte já pode começar 1 dia depois do início da anterior
+    //   (o material do 1º dia já está pronto), MAS nunca pode terminar antes da anterior.
+    // Retorna { inicio: liberação mais cedo (ms), fimMin: fim mínimo da etapa seguinte (ms) }.
+    const UM_DIA_MS = 24 * 60 * 60 * 1000;
+    const liberacaoSobreposta = (pred, extraMs = 0) => {
+      const ini = new Date(pred.data_inicio).getTime();
+      const fim = new Date(pred.data_fim).getTime();
+      const libera = (fim - ini > UM_DIA_MS) ? ini + UM_DIA_MS : fim;
+      return { inicio: libera + extraMs, fimMin: fim + extraMs };
+    };
+
+    // Simula a janela e, se ela terminar antes do fim mínimo exigido pela etapa anterior,
+    // atrasa o início o MÍNIMO necessário (busca binária) para que termine junto/depois dela.
+    const simularComFimMinimo = (inicio, horas, maquinaId, diasTrabalho, horasDiarias, fimMinMs) => {
+      const simular = (ms) => simularJanelaDeTrabalho(new Date(ms), horas, maquinaId, diasTrabalho, horasDiarias);
+      let loMs = new Date(inicio).getTime();
+      let janela = simular(loMs);
+      if (!fimMinMs || janela.fim.getTime() >= fimMinMs) return janela;
+
+      // 1) Acha um início "alto" que já cumpre o fim mínimo
+      let hiMs = loMs;
+      let janelaHi = janela;
+      for (let i = 0; i < 60 && janelaHi.fim.getTime() < fimMinMs; i++) {
+        loMs = hiMs;
+        hiMs += Math.max(fimMinMs - janelaHi.fim.getTime(), 15 * 60 * 1000);
+        janelaHi = simular(hiMs);
+      }
+      // 2) Busca binária pelo menor início que ainda cumpre o fim mínimo (precisão de 5 min)
+      for (let i = 0; i < 20 && hiMs - loMs > 5 * 60 * 1000; i++) {
+        const meio = Math.floor((loMs + hiMs) / 2);
+        const j = simular(meio);
+        if (j.fim.getTime() >= fimMinMs) { hiMs = meio; janelaHi = j; } else { loMs = meio; }
+      }
+      return janelaHi;
+    };
+
+    // 🟢 ENCAIXE EM BURACOS (backfill): cada máquina/slot guarda os intervalos já ocupados.
+    // Uma etapa que só fica pronta DEPOIS de outras (ex.: Dobra esperando uma Impressão longa)
+    // não pode ser jogada para o fim da fila — ela entra no primeiro buraco livre a partir da
+    // sua prontidão. Sem isso, a "fronteira" única da máquina (último fim) deixava a linha vazia.
+    const ocupacoes = {}; // mqId -> [slot] -> [{ ini, fim }] (ms)
+    const ocupacoesDoSlot = (mqId, s) => {
+      if (!ocupacoes[mqId]) ocupacoes[mqId] = [];
+      if (!ocupacoes[mqId][s]) ocupacoes[mqId][s] = [];
+      return ocupacoes[mqId][s];
+    };
+    const registrarOcupacao = (mqId, slots, janela) => {
+      const ini = janela.inicio.getTime();
+      const fim = janela.fim.getTime();
+      for (const s of slots) ocupacoesDoSlot(mqId, s).push({ ini, fim });
+    };
+    // Menor janela que começa a partir de `trtMs` e não colide com nenhum intervalo dos `slots`.
+    const acharJanelaLivre = (mqId, slots, trtMs, horas, diasTrabalho, horasDiarias, fimMinMs) => {
+      const busy = [];
+      for (const s of slots) busy.push(...ocupacoesDoSlot(mqId, s));
+      busy.sort((a, b) => a.ini - b.ini);
+
+      const candidatos = new Set([trtMs]);
+      for (const iv of busy) if (iv.fim > trtMs) candidatos.add(iv.fim);
+      const ordenados = Array.from(candidatos).sort((a, b) => a - b);
+      const horasMs = Math.max(0, Number(horas)) * 3600 * 1000;
+
+      for (const cand of ordenados) {
+        // Pré-filtro barato: cand dentro de um intervalo ocupado, ou buraco menor que a duração.
+        let proximoIni = Infinity;
+        let dentro = false;
+        for (const iv of busy) {
+          if (iv.ini <= cand && cand < iv.fim) { dentro = true; break; }
+          if (iv.ini >= cand && iv.ini < proximoIni) proximoIni = iv.ini;
+        }
+        if (dentro) continue;
+        if (proximoIni !== Infinity && proximoIni - cand < horasMs) continue;
+
+        const janela = simularComFimMinimo(new Date(cand), horas, mqId, diasTrabalho, horasDiarias, fimMinMs);
+        const ini = janela.inicio.getTime();
+        const fim = janela.fim.getTime();
+        if (!busy.some(iv => iv.ini < fim && iv.fim > ini)) return janela;
+      }
+      // Fallback (não deve ocorrer: o último candidato é o fim do último intervalo)
+      return simularComFimMinimo(new Date(trtMs), horas, mqId, diasTrabalho, horasDiarias, fimMinMs);
+    };
+    const avancarFronteira = (mqId, slots, fim) => {
+      for (const s of slots) if (fim > controleMaquinasFim[mqId][s]) controleMaquinasFim[mqId][s] = new Date(fim);
+    };
+
     let travaSeguranca = indefinitas.length * 6;
     let loopContador = 0;
 
@@ -456,8 +543,14 @@ export async function POST(request) {
         let tempoProntidaoTecnica = new Date(t.ideal_inicio);
         let prontoParaAgendar = true;
         let pai = null;
-        let delayCuraMs = 0;
+        let fimMinimoMs = 0; // a etapa não pode terminar antes disso (regra de sobreposição)
         const nomeE = String(t.nome_etapa).toLowerCase();
+        // Registra uma etapa anterior: empurra o início mínimo e o fim mínimo desta etapa
+        const aguardarEtapa = (pred, extraMs = 0) => {
+          const lib = liberacaoSobreposta(pred, extraMs);
+          if (lib.inicio > tempoProntidaoTecnica.getTime()) tempoProntidaoTecnica = new Date(lib.inicio);
+          if (lib.fimMin > fimMinimoMs) fimMinimoMs = lib.fimMin;
+        };
 
         if (t._depUp) {
           pai = resolvidasMap.get(t._depUp);
@@ -526,10 +619,6 @@ export async function POST(request) {
             let componentes = Array.from(new Set([...baseComp, t._skuUp]));
 
             if (componentes.length > 0) {
-                let todosResolvidos = true;
-                let maxFimComponentes = tempoProntidaoTecnica;
-                let precisaCura = false;
-
                 let allCompIndef = [];
                 let allCompRes = [];
 
@@ -561,77 +650,21 @@ export async function POST(request) {
                 }
 
                 if (allCompIndef.length > 0) {
-                    todosResolvidos = false;
-                } else {
-                    for (const tc of allCompRes) {
-                        const fim = new Date(tc.data_fim);
-                        if (fim > maxFimComponentes) maxFimComponentes = fim;
-                        if (tc._isPUR) precisaCura = true;
-                    }
-                }
-
-                if (!todosResolvidos) {
                     prontoParaAgendar = false;
                 } else {
-                    if (precisaCura && !pai) {
-                        maxFimComponentes = new Date(maxFimComponentes.getTime() + (24 * 60 * 60 * 1000));
+                    // Cada componente libera o kit pela regra de sobreposição (1 dia). Componente
+                    // colado em PUR soma 24h de cura (só antes da 1ª etapa de kit, sem pai direto).
+                    for (const tc of allCompRes) {
+                        aguardarEtapa(tc, (tc._isPUR && !pai) ? UM_DIA_MS : 0);
                     }
-                    if (maxFimComponentes > tempoProntidaoTecnica) {
-                        tempoProntidaoTecnica = maxFimComponentes;
-                    }
-                    // Respeita o Pai Direto (Ex: Encaixotamento cola imediatamente no final do Shrink)
-                    if (pai && new Date(pai.data_fim) > tempoProntidaoTecnica) {
-                        tempoProntidaoTecnica = new Date(pai.data_fim);
-                    }
+                    // Respeita o Pai Direto (Ex: Encaixotamento depois do Shrink)
+                    if (pai) aguardarEtapa(pai);
                 }
             }
         }
-        if (pai && prontoParaAgendar && !t._isKit) { 
-          if (pai._isPUR && t._isKit) delayCuraMs = 24 * 60 * 60 * 1000;
-
-          if (t._isEspiral && pai._isFura) {
-            let mqIdPreview = t._isManualEspiral ? 'ESPIRALAR_MANUAL_UNIFIED' : String(t.maquina_id || '').trim();
-            const simPreview = simuladores[mqIdPreview] || {};
-            const maxP = Math.max(1, Number(t.total_maquinas_parque || 1), Number(t.total_pessoas_parque || 1));
-            const nUsadas = Math.min(maxP, Math.max(1, Number(simPreview.usadas || 1)));
-            const modoPrev = String(simPreview.modo || 'DILUIR').toUpperCase();
-            
-            let tempoGastoPelaEspiral = Number(t.tempo_estimado_horas) || 0.016;
-            if (modoPrev !== 'CONCORRENTE') tempoGastoPelaEspiral = tempoGastoPelaEspiral / nUsadas;
-            const tempoPaiReal = pai.tempo_producao_efetivo || 0;
-
-            if (tempoGastoPelaEspiral >= tempoPaiReal) {
-              tempoProntidaoTecnica = new Date(pai.data_inicio);
-              tempoProntidaoTecnica.setUTCHours(tempoProntidaoTecnica.getUTCHours() + 1);
-            } else {
-              const milisegundosDeRetardo = (1 - tempoGastoPelaEspiral) * 60 * 60 * 1000;
-              tempoProntidaoTecnica = new Date(new Date(pai.data_fim).getTime() + milisegundosDeRetardo);
-            }
-            if (tempoProntidaoTecnica < new Date(pai.data_inicio)) tempoProntidaoTecnica = new Date(pai.data_inicio);
-          
-          } else if (t._isDobra && pai._isImp) {
-            let mqIdPreview = String(t.maquina_id || '').trim();
-            const simPreview = simuladores[mqIdPreview] || {};
-            const maxP = Math.max(1, Number(t.total_maquinas_parque || 1), Number(t.total_pessoas_parque || 1));
-            const nUsadas = Math.min(maxP, Math.max(1, Number(simPreview.usadas || 1)));
-            const modoPrev = String(simPreview.modo || 'DILUIR').toUpperCase();
-
-            let tempoGastoDobra = Number(t.tempo_estimado_horas) || 0.016;
-            if (modoPrev !== 'CONCORRENTE') tempoGastoDobra = tempoGastoDobra / nUsadas;
-
-            const fimPaiMs = new Date(pai.data_fim).getTime();
-            const inicioPaiMs = new Date(pai.data_inicio).getTime();
-
-            let trtMs = fimPaiMs + (24 * 60 * 60 * 1000) - (tempoGastoDobra * 60 * 60 * 1000);
-            const limiteMinimoMs = inicioPaiMs + (2 * 60 * 60 * 1000);
-            if (trtMs < limiteMinimoMs) {
-              trtMs = limiteMinimoMs;
-            }
-            tempoProntidaoTecnica = new Date(trtMs);
-
-          } else {
-            tempoProntidaoTecnica = new Date(new Date(pai.data_fim).getTime() + delayCuraMs);
-          }
+        if (pai && prontoParaAgendar && !t._isKit) {
+          // Etapa anterior direta (Impressão→Dobra, Furação→Espiral, etc.): regra de 1 dia
+          aguardarEtapa(pai);
         } else if (!pai && t._depUp && indefinitasById.has(t._depUp)) {
           prontoParaAgendar = false;
         }
@@ -651,8 +684,7 @@ export async function POST(request) {
             for (const r of skuResolvidas) {
               const n = String(r.nome_etapa).toLowerCase();
               if (n.includes('benefic') || n.includes('laminac') || (n.includes('impress') && n.includes('capa'))) {
-                const fim = new Date(r.data_fim);
-                if (fim > tempoProntidaoTecnica) tempoProntidaoTecnica = fim;
+                aguardarEtapa(r);
               }
             }
           }
@@ -674,18 +706,17 @@ export async function POST(request) {
             for (const r of skuResolvidas) {
               const n = String(r.nome_etapa).toLowerCase();
               if (n.includes('benefic') || n.includes('laminac') || n.includes('corte') || n.includes('vinco') || n.includes('impress') || n.includes('dobra') || n.includes('empast')) {
-                const fim = new Date(r.data_fim);
-                if (fim > tempoProntidaoTecnica) tempoProntidaoTecnica = fim;
+                aguardarEtapa(r);
               }
             }
           }
         }
 
-        if (prontoParaAgendar) candidatosAptos.push({ tarefa: t, trt: tempoProntidaoTecnica });
+        if (prontoParaAgendar) candidatosAptos.push({ tarefa: t, trt: tempoProntidaoTecnica, fimMin: fimMinimoMs });
       }
 
       if (candidatosAptos.length === 0 && indefinitas.length > 0) {
-        candidatosAptos.push({ tarefa: indefinitas[0], trt: new Date(indefinitas[0].ideal_inicio) });
+        candidatosAptos.push({ tarefa: indefinitas[0], trt: new Date(indefinitas[0].ideal_inicio), fimMin: 0 });
       }
       if (candidatosAptos.length === 0) break;
 
@@ -711,7 +742,7 @@ export async function POST(request) {
         return pA - pB;
       });
 
-      const { tarefa, trt } = candidatosAptos[0];
+      const { tarefa, trt, fimMin } = candidatosAptos[0];
       let mqId = String(tarefa.maquina_id || '').trim();
       let diasTrabBase = tarefa.dias_trabalho;
       let horasDiariasBase = tarefa.horas_diarias;
@@ -727,7 +758,9 @@ export async function POST(request) {
         if (espiraisFisicas.length > 0) {
           diasTrabBase = espiraisFisicas[0].dias_trabalho || 5;
           horasDiariasBase = espiraisFisicas[0].horas_diarias || 24;
-          const capacidadeTotalGrupo = espiraisFisicas.reduce((acc, m) => acc + Math.max(Number(m.pessoas || 1), Number(m.maquinas || 1)), 0);
+          // A linha é UMA só: cada cadastro é a produtividade de um tamanho de espiral com a
+          // mesma equipe. Capacidade = maior equipe cadastrada (não a soma dos cadastros).
+          const capacidadeTotalGrupo = espiraisFisicas.reduce((acc, m) => Math.max(acc, Number(m.pessoas || 1), Number(m.maquinas || 1)), 1);
           tarefa.total_maquinas_parque = capacidadeTotalGrupo;
           tarefa.total_pessoas_parque = capacidadeTotalGrupo;
         }
@@ -775,20 +808,22 @@ export async function POST(request) {
       if (modoOperacao === 'DILUIR') {
         tempoRealAlocado = tempoRealAlocado / numMaquinasUsadas;
         unidadesOcupadas = numMaquinasUsadas;
-        janelaFinal = simularJanelaDeTrabalho(dataInicioReal, tempoRealAlocado, mqId, diasTrabBase, horasDiariasBase);
-        for (let s = 0; s < numMaquinasUsadas; s++) controleMaquinasFim[mqId][s] = janelaFinal.fim;
+        const todosSlots = Array.from({ length: numMaquinasUsadas }, (_, s) => s);
+        janelaFinal = acharJanelaLivre(mqId, todosSlots, tempoParaOcupacao.getTime(), tempoRealAlocado, diasTrabBase, horasDiariasBase, fimMin);
+        registrarOcupacao(mqId, todosSlots, janelaFinal);
+        avancarFronteira(mqId, todosSlots, janelaFinal.fim.getTime());
       } else if (modoOperacao === 'CONCORRENTE') {
         let menorFimTime = Infinity;
         for (let s = 0; s < numMaquinasUsadas; s++) {
-          let tDisponivel = controleMaquinasFim[mqId][s] > tempoParaOcupacao ? controleMaquinasFim[mqId][s] : tempoParaOcupacao;
-          let janelaTeste = simularJanelaDeTrabalho(tDisponivel, tempoRealAlocado, mqId, diasTrabBase, horasDiariasBase);
+          let janelaTeste = acharJanelaLivre(mqId, [s], tempoParaOcupacao.getTime(), tempoRealAlocado, diasTrabBase, horasDiariasBase, fimMin);
           if (janelaTeste.fim.getTime() < menorFimTime) {
             menorFimTime = janelaTeste.fim.getTime();
             janelaFinal = janelaTeste;
             slotEscolhidoIndex = s;
           }
         }
-        controleMaquinasFim[mqId][slotEscolhidoIndex] = janelaFinal.fim;
+        registrarOcupacao(mqId, [slotEscolhidoIndex], janelaFinal);
+        avancarFronteira(mqId, [slotEscolhidoIndex], janelaFinal.fim.getTime());
       } else {
         let menorFimTime = Math.min(...controleMaquinasFim[mqId].map(d => d.getTime()));
         let slotsDisponiveisJuntos = [];
@@ -798,13 +833,13 @@ export async function POST(request) {
         const divisorReal = slotsDisponiveisJuntos.length || 1;
         tempoRealAlocado = tempoRealAlocado / divisorReal;
         unidadesOcupadas = divisorReal;
-        let tRealInicio = menorFimTime > tempoParaOcupacao.getTime() ? new Date(menorFimTime) : new Date(tempoParaOcupacao);
-        janelaFinal = simularJanelaDeTrabalho(tRealInicio, tempoRealAlocado, mqId, diasTrabBase, horasDiariasBase);
-        slotsDisponiveisJuntos.forEach(s => { controleMaquinasFim[mqId][s] = janelaFinal.fim; });
+        janelaFinal = acharJanelaLivre(mqId, slotsDisponiveisJuntos, tempoParaOcupacao.getTime(), tempoRealAlocado, diasTrabBase, horasDiariasBase, fimMin);
+        registrarOcupacao(mqId, slotsDisponiveisJuntos, janelaFinal);
+        avancarFronteira(mqId, slotsDisponiveisJuntos, janelaFinal.fim.getTime());
         slotEscolhidoIndex = slotsDisponiveisJuntos[0] || 0;
       }
 
-      ultimaAtividadeMaquina[mqId] = janelaFinal.fim;
+      if (!ultimaAtividadeMaquina[mqId] || janelaFinal.fim > ultimaAtividadeMaquina[mqId]) ultimaAtividadeMaquina[mqId] = janelaFinal.fim;
 
       const dadosTooltip = {
         tiragem: tarefa.pm_tiragem || 'N/A',
