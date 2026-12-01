@@ -218,9 +218,12 @@ export async function PATCH(request) {
 
     await client.query('BEGIN');
 
+    // Os cálculos guardam IDs de máquinas da gráfica: trocar a gráfica os invalida.
+    const trocaGrafica = novaGrafica !== null && novaGrafica.toUpperCase() !== grafica_limpa.toUpperCase();
+
     // 1. Limpeza de cálculos (usando as CHAVES ATUAIS, antes de renomear).
-    if (limpar_calculos === true) {
-      for (const tabela of TABELAS_CALCULO) {
+    if (limpar_calculos === true || trocaGrafica) {
+      for (const tabela of [...TABELAS_CALCULO, 'kit_calculos']) {
         await client.query(
           `DELETE FROM ${tabela}
            WHERE UPPER(TRIM(filtro_producao)) = UPPER(TRIM($1))
@@ -228,6 +231,30 @@ export async function PATCH(request) {
           [filtro, grafica_limpa]
         );
       }
+    } else if (novoFiltro !== null) {
+      // Só o nome do lote mudou: os cálculos acompanham o lote. Sem isso eles ficavam
+      // presos no nome antigo (SKUs voltavam como pendentes e o Gantt ficava com sobras).
+      await client.query(
+        `UPDATE os_calculos SET filtro_producao = $1
+         WHERE UPPER(TRIM(filtro_producao)) = UPPER(TRIM($2)) AND UPPER(TRIM(grafica)) = UPPER(TRIM($3))`,
+        [novoFiltro, filtro, grafica_limpa]
+      );
+      await client.query(
+        `UPDATE kit_calculos SET filtro_producao = $1
+         WHERE UPPER(TRIM(filtro_producao)) = UPPER(TRIM($2)) AND UPPER(TRIM(grafica)) = UPPER(TRIM($3))`,
+        [novoFiltro, filtro, grafica_limpa]
+      );
+      // Os IDs do Gantt levam um escopo md5("GRAFICA|LOTE")[0:6] (ver miolo/salvar-calculo):
+      // recalcula para o lote novo, senão o nome antigo reutilizado colidiria com estes IDs.
+      const novoEscopo = `regexp_replace(%s, '@[0-9a-f]{6}_', '@' || left(md5(UPPER(TRIM(grafica)) || '|' || UPPER($1)), 6) || '_')`;
+      await client.query(
+        `UPDATE gantt_tarefas
+            SET filtro_producao = $1,
+                id = ${novoEscopo.replace('%s', 'id')},
+                id_dependencia = CASE WHEN id_dependencia IS NULL THEN NULL ELSE ${novoEscopo.replace('%s', 'id_dependencia')} END
+          WHERE UPPER(TRIM(filtro_producao)) = UPPER(TRIM($2)) AND UPPER(TRIM(grafica)) = UPPER(TRIM($3))`,
+        [novoFiltro, filtro, grafica_limpa]
+      );
     }
 
     // 2. UPDATE em cascata nas 5 tabelas físicas.

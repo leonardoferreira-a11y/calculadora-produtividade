@@ -611,9 +611,10 @@ export default function GestaoProducao() {
     } catch (error) { mostrarAviso('Erro de rede ao salvar kit.', 'erro'); } finally { setLoading(false); }
   };
 
-  const graficasDisponiveis =Array.from(new Set(lotes.map(l => l.grafica).filter(Boolean))).sort();
+  const normGrafica = (s: unknown) => String(s ?? '').trim().toUpperCase();
+  const graficasDisponiveis = Array.from(new Set(lotes.map(l => normGrafica(l.grafica)).filter(Boolean))).sort();
   const lotesFiltrados = lotes.filter(l => {
-    if (filtroGrafica && l.grafica !== filtroGrafica) return false;
+    if (filtroGrafica && normGrafica(l.grafica) !== normGrafica(filtroGrafica)) return false;
     if (filtroStatus === 'calculado' && !l.status_calculado) return false;
     if (filtroStatus === 'aberto' && l.status_calculado) return false;
     return true;
